@@ -1,0 +1,120 @@
+# =============================================================================
+# Resilient State-Machine Replication — cluster orchestration
+#
+#   keygen      one-shot PKI bootstrap (writes 5 Ed25519 key pairs to ./keys)
+#   toxiproxy   network fault injector; every inter-node link is routed through it
+#   node0..3    honest consensus replicas (node.py)
+#   node4       the 5th replica, run as the Byzantine ADVERSARY (adversary.py)
+#   client      concurrent transaction generator (run on demand: --profile load)
+#
+#   MODE=A  -> Basic Paxos (crash-fault tolerant, tolerates 2 crashes)
+#   MODE=B  -> PBFT        (Byzantine-fault tolerant, tolerates 1 malicious node)
+#
+# Usage:
+#   docker compose build
+#   MODE=A docker compose up -d                 # Paxos cluster
+#   docker compose --profile load run --rm client
+#   MODE=B docker compose up -d                 # PBFT cluster (node4 misbehaves)
+#   ./tests/chaos_test.sh                        # inject partitions/latency/crashes
+# =============================================================================
+
+x-node-common: &node-common
+  build: .
+  restart: unless-stopped
+  depends_on:
+    keygen:
+      condition: service_completed_successfully
+    toxiproxy:
+      condition: service_started
+  volumes:
+    - ./keys:/keys:ro
+    - ./data:/data
+  environment: &node-env
+    NUM_NODES: "5"
+    LISTEN_HOST: "0.0.0.0"
+    LISTEN_PORT: "5000"
+    # All peer links go THROUGH Toxiproxy so faults can be injected on any of them.
+    PEERS: "0=toxiproxy:26000,1=toxiproxy:26001,2=toxiproxy:26002,3=toxiproxy:26003,4=toxiproxy:26004"
+    MODE: "${MODE:-A}"
+    KEY_DIR: "/keys"
+    DATA_DIR: "/data"
+    HB_INTERVAL: "0.5"
+    HB_TIMEOUT: "2.0"
+    PHASE_TIMEOUT: "3.0"
+
+services:
+  # --- PKI bootstrap: generate the cluster's Ed25519 key pairs exactly once ----
+  keygen:
+    build: .
+    command: ["python", "crypto_utils.py", "/keys", "5"]
+    volumes:
+      - ./keys:/keys
+
+  # --- network fault injector --------------------------------------------------
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    ports:
+      - "8474:8474"          # admin/REST API used by tests/chaos_test.sh
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+
+  # --- honest replicas ---------------------------------------------------------
+  node0:
+    <<: *node-common
+    command: ["python", "node.py"]
+    environment:
+      <<: *node-env
+      NODE_ID: "0"
+
+  node1:
+    <<: *node-common
+    command: ["python", "node.py"]
+    environment:
+      <<: *node-env
+      NODE_ID: "1"
+
+  node2:
+    <<: *node-common
+    command: ["python", "node.py"]
+    environment:
+      <<: *node-env
+      NODE_ID: "2"
+
+  node3:
+    <<: *node-common
+    command: ["python", "node.py"]
+    environment:
+      <<: *node-env
+      NODE_ID: "3"
+
+  # --- 5th replica, runs as the Byzantine adversary (active only in MODE=B) -----
+  node4:
+    <<: *node-common
+    command: ["python", "adversary.py"]
+    environment:
+      <<: *node-env
+      NODE_ID: "4"
+      ADVERSARY_BEHAVIOR: "${ADVERSARY_BEHAVIOR:-equivocate}"  # equivocate | suppress_commit | forge
+
+  # --- transaction client (on demand) -----------------------------------------
+  client:
+    build: .
+    profiles: ["load"]
+    depends_on:
+      - node0
+      - node1
+      - node2
+      - node3
+      - node4
+    command: ["python", "client.py"]
+    environment:
+      CLIENT_ID: "c1"
+      CLIENT_HOST: "client"
+      REPLY_PORT: "7000"
+      # The client talks DIRECTLY to replicas (not through Toxiproxy) so that
+      # injected inter-node faults, not client-link faults, drive the experiment.
+      NODES: "0=node0:5000,1=node1:5000,2=node2:5000,3=node3:5000,4=node4:5000"
+      NUM_TXNS: "${NUM_TXNS:-20}"
+      RETRY_TIMEOUT: "4.0"
+      RUN_SECONDS: "${RUN_SECONDS:-90}"

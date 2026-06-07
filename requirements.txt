@@ -1,0 +1,3 @@
+# Consensus engine runtime dependencies.
+# asyncio, json, hashlib, socket etc. are part of the Python standard library.
+cryptography>=42.0

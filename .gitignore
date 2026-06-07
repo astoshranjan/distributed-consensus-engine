@@ -1,0 +1,10 @@
+# runtime artifacts
+data/
+keys/
+.env
+# python
+__pycache__/
+*.pyc
+# editor / OS
+.vscode/
+.DS_Store
